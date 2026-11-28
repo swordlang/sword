@@ -159,22 +159,31 @@ arguments to reach the answer:
 | a channel copied, stored or returned | the compiler can no longer follow it |
 | an `extern` call, or one through an `extern func` | the clock, the operating system, malloc's addresses |
 | an address turned into a number | the layout decides |
-| a call through an interface or a function value | unless every target is det |
+| the memory of a float read as anything but floats | a NaN's bits: `0.0/0.0` has the sign set on x86-64 and not on arm64 |
+| a call through an interface or a function value | unless every target the program has is det |
 | a call to anything that is not det | |
 
 What is *not* on that list is the point: `scope`, `spawn` and `parallel for`
 are all fine, and so is a channel with one sender and one receiver in each
 scope that only ever waits for the next value — Kahn's condition, under which a
 network of tasks computes a function of its inputs. Two tasks cannot touch the same memory — the race checker says
-so — and a reduction combines its pieces in the order they were cut, so the
+so, and a call that hands one memory to two parameters its tasks need apart
+is refused — and a reduction combines its pieces in the order they were cut, so the
 answer does not depend on the pool.
 
 Every function is analysed, whether or not it says `det`; writing it asks to be
 told when the property is lost, and the message walks the chain from what was
-claimed to the call that lost it. A pointer is opaque to whoever is handed one,
-so an arena doing arithmetic on addresses to align what it hands out does not
-make its callers depend on the layout — only reading an address as a number
-here does.
+claimed to the call that lost it. An address read as a number takes det away
+from every caller too, since the number can be returned or stored. The one
+exception is `mem.Arena`'s `Alloc`, which reads its buffer's address to align
+what it hands out. Anything in a frame that holds an array starts on a
+multiple of 16 on every machine, and a buffer inside it sits at an offset the
+layout fixes, so for any alignment up to 16 the arena hands out the same
+offsets wherever the frame lands. A float's bits are read with `num.Bits`,
+which gives every NaN as the one `NaN()` makes; `std/chan` and `std/mem` copy
+a float's bytes without looking at them and keep det. An interface nothing in the program implements is never called
+through, so a call through it takes nothing away. `shield det` lists every
+function and what it was found to be ([Command line](#command-line)).
 
 ## Statements
 
@@ -196,6 +205,7 @@ switch subject { case a, b: ... default: ... }
 
 parallel for i in a..b { }         // no break; continue skips one index
 parallel for i in a..b reduce(+: acc) { }
+parallel for off, part in xs.chunks(n) { }   // a turn writes only its piece
 
 scope { spawn f(args) ... }
 lock name := shared_value { }
@@ -826,6 +836,18 @@ would fabricate a non-null guarantee. A raw pointer and an `extern func` convert
 both ways; a `func` converts to an `extern func` of the same signature and to
 nothing else.
 
+A float converts to an integer by dropping its fraction: `i64(-2.7)` is `-2`.
+A NaN, an infinity, or a value whose whole part the type cannot hold panics in
+a mode with checks, since the processors disagree on what to give instead —
+x86-64 answers the most negative value for all of them, arm64 the nearest one.
+In `fast` and `small` it gives the nearest value of the type, and `0` for a
+NaN, on every machine.
+
+```sword
+n := i64(1.0e30)    // panics; in fast, 9223372036854775807
+b := u8(255.9)      // 255
+```
+
 `p[a..b]` on a `[*]T`, with both bounds written, produces a `[]T`. It is the
 crossing from unchecked memory to checked.
 
@@ -1366,6 +1388,7 @@ func Cos(x f64) f64
 func Inf() f64
 func NaN() f64
 func IsNaN(v f64) bool
+func Bits(v f64) u64      // every NaN is 0x7FF8000000000000; an f32 goes through f64(x)
 ```
 
 ### `std/par`
@@ -1818,6 +1841,23 @@ func (s Stats) Running() i64      // Started - Finished
 | `StackBytes` | what one task's stack reserves, which `SWORD_STACK_KB` sets |
 | `IoThreads` | threads kept for calls that cannot be put down, capped by `SWORD_IO_THREADS` |
 
+The worker count is the program's to set as well:
+
+```sword
+func SetThreads(n u64) !void      // NoThreads for 0, ThreadsStarted after the first spawn
+```
+
+`SWORD_THREADS` stays the default, and the call overrides it. **It holds only
+until the first spawn**, because that is when the workers start, and a running
+worker cannot be stopped without first emptying its queue. Every call after
+that fails with `ThreadsStarted`, even one asking for the count already in
+force, so the answer does not depend on how many cores the machine has. Under
+`shield test` the workers are up before any test runs. A count above
+`SWORD_MAX_THREADS` raises that ceiling. Under `SWORD_SIM_SEED` the program
+stays on its one thread and the call changes nothing. What a `parallel for`
+computes does not depend on the count, since its cut is made from the range
+alone.
+
 ### `std/net`
 
 TCP and UDP. `Listen` and `ListenUDP` bind loopback only; the `On` forms take
@@ -2046,8 +2086,9 @@ its two halves. The strings point into the connection's read buffer, so they are
 valid for as long as the handler runs.
 
 ```sword
-func (r *Request) Param(name string) string  // what a {name} route matched
-func (r *Request) Query(name string) string  // still percent-encoded
+func (r *Request) Param(name string) string     // what a {name} route matched
+func (r *Request) Query(name string) string     // still percent-encoded
+func (r *Request) Cookie(name string) ?string   // first cookie with that name
 ```
 
 Routing. A `{name}` in a pattern matches one path segment and a `{name...}` at the
@@ -2255,8 +2296,8 @@ simulator does not simulate yet. See [Simulation](testing.md#simulation).
 | `fast` | no | full |
 | `small` | no | for size |
 
-Shift checks go with bounds and overflow checks. A division is checked in every
-mode.
+Shift checks and the range of a float converted to an integer go with bounds
+and overflow checks. A division is checked in every mode.
 
 `shield checks` lists the bounds checks a program still pays for, one line
 each in the form of a compiler diagnostic, so an editor can go to it:
@@ -2270,6 +2311,9 @@ nbody.sword:114:11: ay[i]: checked on every turn
 An index is proven in range, and never checked, when `for i in a..xs.len`
 walks the slice it indexes and nothing can change that slice: it is immutable,
 or the loop is a `parallel for`, whose body may write `xs[i]` but never `xs`.
+A piece of `xs.chunks(n)` counts as a slice nothing can change, `mut` or not,
+when its turn neither assigns it nor takes its address: it is made for that
+turn, so only its elements can be written.
 An index is tested once before the loop when the slice is immutable and the
 index is the loop's own or a name no turn changes. The loop then runs without
 the check when the test passes and as written when it fails, so a panic comes
@@ -2280,6 +2324,29 @@ index is in range run in the middle without checks, and the ones before and
 after run as written, in the same order. Neither of these applies to a body
 with a loop, a `scope` or a `spawn` inside. `-all` lists the proven ones too. Only the
 program's own package is listed, in the mode given, `safe` by default.
+
+`shield det` lists the functions of the package that are not det, each with the
+chain that took it away, and `-all` the det ones too; the last line counts them:
+
+```
+$ shield det sim.sword
+sim.sword:5:1: visit: not det
+    sim.sword:6:13: visit reads or writes an atomic
+sim.sword:10:1: step: not det
+    sim.sword:12:23: step calls visit, which is not det
+    sim.sword:6:13: visit reads or writes an atomic
+sim.sword:16:1: main: not det
+    sim.sword:21:25: main reads or writes an atomic
+1 of 4 functions det
+```
+
+It also takes a library, a directory with no `main`. A library cannot know what
+it will be handed, so a function whose only way of losing det is a call through
+an interface is det on that condition, `Copy: det when its mem.Allocator is`,
+and counted apart: `1 of 5 functions det, 3 more when what they are handed is`.
+In a program the condition is settled by what the program binds into the
+interface. A generic is det when every instance the program makes of it is; one
+nothing instantiates is not counted.
 
 ## Environment
 

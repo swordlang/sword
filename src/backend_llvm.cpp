@@ -169,6 +169,16 @@ struct Emitter {
 
   static int align_for(const Type *t) { return (int)align_of(t); }
 
+  static bool holds_array(const Type *t, int depth = 0) {
+    if (!t || depth > 8) return false;
+    if (t->kind == TY_ARRAY) return true;
+    if (t->kind == TY_OPT) return holds_array(t->elem, depth + 1);
+    if (t->kind == TY_STRUCT && !t->is_interface)
+      for (const Field &f : t->fields)
+        if (holds_array(f.type, depth + 1)) return true;
+    return false;
+  }
+
   const char *arith(const IrInst &in) {
     bool sign = in.type->is_signed;
     if (in.type->kind == TY_FLOAT) {
@@ -244,10 +254,15 @@ struct Emitter {
     case IR_FUNCADDR:
       return; // globals are referenced by name
 
-    case IR_ALLOCA:
+    case IR_ALLOCA: {
+      // A buffer is aligned to 16 on every machine, so an arena made from it
+      // aligns what it hands out from the same starting point everywhere.
+      int align = align_for(in.type);
+      if (holds_array(in.type) && align < 16) align = 16;
       fprintf(out, "  %s = alloca %s, align %d\n", val(in.dst).c_str(),
-              ll_type(in.type).c_str(), align_for(in.type));
+              ll_type(in.type).c_str(), align);
       break;
+    }
 
     case IR_LOAD:
       fprintf(out, "  %s = load %s, ptr %s, align %d\n", val(in.dst).c_str(),
@@ -293,6 +308,17 @@ struct Emitter {
         return x->kind == TY_PTR || x->kind == TY_RAWPTR ||
                x->kind == TY_FUNC || x->kind == TY_OPT;
       };
+      if (from->kind == TY_FLOAT && to->kind == TY_INT && in.imm == 1) {
+        std::string name = std::string("llvm.fpto") +
+                           (to->is_signed ? "si" : "ui") + ".sat.i" +
+                           std::to_string(to->bits) +
+                           (from->bits == 64 ? ".f64" : ".f32");
+        intrinsics.insert("declare " + ll_type(to) + " @" + name + "(" +
+                          ll_type(from) + ")");
+        fprintf(out, "  %s = call %s @%s(%s)\n", val(in.dst).c_str(),
+                ll_type(to).c_str(), name.c_str(), typed(in.a).c_str());
+        break;
+      }
       const char *how;
       if (is_address(from) && to->kind == TY_INT)
         how = "ptrtoint";
@@ -770,6 +796,13 @@ struct Emitter {
         {"sword_offload", "declare i64 @sword_offload(ptr, ptr)"},
         {"sword_errno", "declare i32 @sword_errno()"},
         {"sword_set_errno", "declare void @sword_set_errno(i32)"},
+        {"sword_fp_current", "declare ptr @sword_fp_current()"},
+        {"sword_fp_open",
+         "declare ptr @sword_fp_open(ptr, ptr, ptr, i64, i64)"},
+        {"sword_fp_grant", "declare i32 @sword_fp_grant(ptr, ptr, i64, i32)"},
+        {"sword_fp_enter", "declare ptr @sword_fp_enter(ptr)"},
+        {"sword_fp_leave", "declare void @sword_fp_leave(ptr)"},
+        {"sword_fp_join", "declare void @sword_fp_join(ptr)"},
     };
     bool any = false;
     for (const auto &entry : runtime) {

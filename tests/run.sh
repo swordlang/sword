@@ -826,6 +826,22 @@ else
     fail=$((fail + 1))
 fi
 
+# runtime.SetThreads holds outside the simulator; a seed keeps its one thread.
+if "$shield" "$root/tests/simprograms/threads.sword" -o "$tmp/simthreads" \
+        > "$tmp/simthreads.log" 2>&1; then
+    a=$("$tmp/simthreads")
+    b=$(SWORD_SIM_SEED=3 "$tmp/simthreads")
+    if [ "$a" = 3 ] && [ "$b" = 1 ]; then
+        pass=$((pass + 1))
+    else
+        echo "FAIL simulated threads: '$a' unsimulated, '$b' under a seed; want 3 and 1"
+        fail=$((fail + 1))
+    fi
+else
+    echo "FAIL simulated threads: compilation failed"
+    fail=$((fail + 1))
+fi
+
 # crypto.Random under a seed is the seed's: the same one gives the same bytes,
 # another gives others, and outside the simulator no two runs agree.
 if "$shield" "$root/tests/simprograms/random.sword" -o "$tmp/simrandom" \
@@ -954,6 +970,17 @@ else
     fail=$((fail + 1))
 fi
 
+# Without checks a float past an integer's range saturates, on every machine
+# the same way, where the instruction alone gives different answers.
+got_sat=$(cd "$root" && "$shield" --mode=fast tests/modes/floatsat.sword -o "$tmp/floatsat" 2>&1 &&
+    "$tmp/floatsat")
+if [ "$got_sat" = "0 9223372036854775807 -9223372036854775808 255 0 4294967295" ]; then
+    pass=$((pass + 1))
+else
+    echo "FAIL --mode=fast float to integer: $got_sat"
+    fail=$((fail + 1))
+fi
+
 # `shield checks` lists every bounds check of the program's own package that
 # is still in the code, and with -all the ones proven away too, one line each.
 want_checks='tests/checkslist.sword:8:19: xs[i]: proven in range
@@ -988,6 +1015,61 @@ else
     pass=$((pass + 1))
 fi
 
+# `shield det` lists which functions of the package are det, the chain under
+# each one that is not, and with -all the det ones too. A library listed on
+# its own, with no main, is det on a condition where it calls through an
+# interface; a program knows what implements one, and one nothing implements
+# is never called through.
+want_det='tests/detlist.sword:16:1: Twice.By: det
+tests/detlist.sword:20:1: add: det
+tests/detlist.sword:24:1: counted: not det
+    tests/detlist.sword:26:13: counted reads or writes an atomic
+tests/detlist.sword:30:1: stamped: not det
+    tests/detlist.sword:31:24: stamped calls time.Now, which is not det
+    std/time/time.sword:67:39: time.Now calls out of the language
+tests/detlist.sword:34:1: later: not det
+    tests/detlist.sword:35:23: later calls stamped, which is not det
+    tests/detlist.sword:31:24: stamped calls time.Now, which is not det
+    std/time/time.sword:67:39: time.Now calls out of the language
+tests/detlist.sword:38:1: first: det
+tests/detlist.sword:46:1: scaled: det
+tests/detlist.sword:50:1: grab: det
+tests/detlist.sword:55:1: main: not det
+    tests/detlist.sword:59:23: main calls counted, which is not det
+    tests/detlist.sword:26:13: counted reads or writes an atomic
+5 of 9 functions det; 1 generic function nothing instantiates is not counted'
+want_detlib='tests/detlib/detlib.sword:14:1: Copy: det when its mem.Allocator is
+    tests/detlib/detlib.sword:15:29: Copy calls mem.Alloc$u8
+    std/mem/mem.sword:135:21: mem.Alloc$u8 calls through an interface
+tests/detlib/detlib.sword:22:1: Twice: det when its mem.Allocator is
+    tests/detlib/detlib.sword:23:16: Twice calls Copy
+    tests/detlib/detlib.sword:15:29: Copy calls mem.Alloc$u8
+    std/mem/mem.sword:135:21: mem.Alloc$u8 calls through an interface
+tests/detlib/detlib.sword:27:1: Both: det when its Scale and mem.Allocator are
+    tests/detlib/detlib.sword:28:16: Both calls through an interface
+tests/detlib/detlib.sword:39:1: Stamp: not det
+    tests/detlib/detlib.sword:40:40: Stamp calls time.Now, which is not det
+    std/time/time.sword:67:39: time.Now calls out of the language
+1 of 5 functions det, 3 more when what they are handed is'
+got_det=$(cd "$root" && "$shield" det -all tests/detlist.sword 2>&1 |
+    sed "s|$root/||")
+got_detlib=$(cd "$root" && "$shield" det tests/detlib 2>&1 | sed "s|$root/||")
+got_nomain=$(cd "$root" && "$shield" tests/detlib -o "$tmp/detlib" 2>&1)
+if [ "$got_det" != "$want_det" ]; then
+    echo "FAIL shield det -all:"
+    printf '%s\n' "$got_det" | sed 's/^/     /'
+    fail=$((fail + 1))
+elif [ "$got_detlib" != "$want_detlib" ]; then
+    echo "FAIL shield det on a library:"
+    printf '%s\n' "$got_detlib" | sed 's/^/     /'
+    fail=$((fail + 1))
+elif ! printf '%s\n' "$got_nomain" | grep -qF "no 'main' function"; then
+    echo "FAIL a build of a library still needs main: $got_nomain"
+    fail=$((fail + 1))
+else
+    pass=$((pass + 1))
+fi
+
 # Each way of dropping a bounds check can be switched off for measuring, and
 # with all of them off every index in a loop is checked on every turn. Under
 # --audit a dropped check stays in as one with a message of its own.
@@ -1006,6 +1088,32 @@ elif ! printf '%s\n' "$got_unknown" | grep -qF "nothing called 'nothing' to buil
     fail=$((fail + 1))
 elif [ "$audited" = 0 ] || [ "$unaudited" != 0 ]; then
     echo "FAIL --audit: the message $audited times with it, $unaudited without"
+    fail=$((fail + 1))
+else
+    pass=$((pass + 1))
+fi
+
+# Under --audit=footprints two live tasks reaching one byte, one of them to
+# write, abort with both places, on every run: here through C, which the race
+# checker cannot see into. Memory handed out apart runs to the end.
+fp="$tmp/footprints"
+mkdir -p "$fp"
+"$shield" --audit=footprints "$root/tests/footprints/overlap.sword" -o "$fp/overlap" 2> "$fp/log"
+"$shield" --audit=footprints "$root/tests/footprints/apart.sword" -o "$fp/apart" 2>> "$fp/log"
+SWORD_THREADS=1 "$fp/overlap" > /dev/null 2> "$fp/said"
+overlap=$?
+apart1=$(SWORD_THREADS=1 "$fp/apart" > /dev/null 2>&1; echo $?)
+apart4=$(SWORD_THREADS=4 "$fp/apart" > /dev/null 2>&1; echo $?)
+unknown=$("$shield" --audit=nothing "$root/tests/footprints/apart.sword" -o "$fp/x" 2>&1)
+if [ "$overlap" != 134 ] ||
+    ! grep -qE 'footprint overlap: the task at .*overlap.sword:31 and the task at .*overlap.sword:32 both reach \[0x[0-9a-f]+, 0x[0-9a-f]+\), and one writes' "$fp/said"; then
+    echo "FAIL --audit=footprints: exit $overlap from the overlap, saying: $(cat "$fp/said" "$fp/log")"
+    fail=$((fail + 1))
+elif [ "$apart1" != 56 ] || [ "$apart4" != 56 ]; then
+    echo "FAIL --audit=footprints: memory handed out apart gave $apart1 and $apart4, want 56"
+    fail=$((fail + 1))
+elif ! printf '%s\n' "$unknown" | grep -qF "nothing called 'nothing' to audit (bounds, footprints)"; then
+    echo "FAIL --audit=nothing: $unknown"
     fail=$((fail + 1))
 else
     pass=$((pass + 1))
