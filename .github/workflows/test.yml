@@ -76,15 +76,27 @@ jobs:
         env:
           SWORD_ANSWERS: ${{ matrix.tls == 'with' && format('{0}/answers.txt', runner.temp) || '' }}
         run: ./tests/threads.sh
+      # --cpu lets LLVM use wider instructions, x86-64-v3 among them the fused
+      # multiply-add, which would round once where the program rounds twice.
+      # The answers built that way join the comparison.
+      - name: The suite built for a named level of this machine
+        if: matrix.tls == 'with'
+        env:
+          SWORD_COUNTS: 1
+          SWORD_ANSWERS: ${{ format('{0}/answers-level.txt', runner.temp) }}
+          SWORD_FLAGS: --cpu=${{ runner.arch == 'X64' && 'x86-64-v3' || runner.os == 'macOS' && 'armv8.5-a' || 'armv8.2-a' }}
+        run: ./tests/threads.sh
       - if: matrix.tls == 'with'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: answers-${{ matrix.os }}
-          path: ${{ runner.temp }}/answers.txt
+          path: |
+            ${{ runner.temp }}/answers.txt
+            ${{ runner.temp }}/answers-level.txt
 
   # A det program answers the same bits on every machine, so every test that
   # prints something must print the same thing on x86-64 and on arm64, on Linux
-  # and on macOS.
+  # and on macOS, built for the base level or for a named one.
   answers:
     name: same answers on every machine
     needs: test
@@ -95,17 +107,19 @@ jobs:
         with:
           pattern: answers-*
       - run: |
-          set -- answers-*/answers.txt
-          [ $# -eq 3 ] || { echo "want three machines' answers, have $#"; exit 1; }
+          set -- answers-*/answers*.txt
+          [ $# -eq 6 ] || { echo "want three machines' answers at two levels, have $#"; exit 1; }
           bad=0
-          for other in "$2" "$3"; do
-            if ! diff "$1" "$other" > diff.txt; then
-              echo "$1 and $other differ:"
+          first=$1
+          shift
+          for other in "$@"; do
+            if ! diff "$first" "$other" > diff.txt; then
+              echo "$first and $other differ:"
               cat diff.txt
               bad=1
             fi
           done
-          [ "$bad" -eq 0 ] && echo "$(wc -l < "$1") tests, the same answers on all three"
+          [ "$bad" -eq 0 ] && echo "$(wc -l < "$first") tests, the same answers on all six"
           exit "$bad"
 
   sanitizers:
