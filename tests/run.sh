@@ -425,6 +425,26 @@ refused "--target with no runtime for it" "make TARGET=x86_64-sword-none" \
 refused "shield test --target" "test runs what it builds" \
     test "$tmp/picked" --target=x86_64-unknown-linux-gnu
 
+# --cpu names a level of the machine being built for, never "native", and a
+# level is a name from a fixed list, so nothing else reaches the shell.
+refused "--cpu=native" "depends on the machine that builds" \
+    "$tmp/cross/main.sword" --cpu=native -c -o "$tmp/cross/main.o"
+refused "--cpu with no such level" "is not a level" \
+    "$tmp/cross/main.sword" "--cpu=x86-64-v3; touch $tmp/cross/ran" -c -o "$tmp/cross/main.o"
+refused "--cpu of x86-64 for arm64" "is a level of x86-64" \
+    "$tmp/cross/main.sword" --target=aarch64-unknown-linux-gnu --cpu=x86-64-v3 -c -o "$tmp/cross/main.o"
+refused "--cpu of arm64 for x86-64" "is a level of arm64" \
+    "$tmp/cross/main.sword" --target=x86_64-unknown-linux-gnu --cpu=armv9-a -c -o "$tmp/cross/main.o"
+if "$shield" "$tmp/cross/main.sword" --target=x86_64-unknown-linux-gnu \
+        --cpu=x86-64-v4 -c -o "$tmp/cross/level.o" > "$tmp/cross/level.log" 2>&1 &&
+    "$shield" "$tmp/cross/main.sword" --target=aarch64-unknown-linux-gnu \
+        --cpu=armv9.5-a -c -o "$tmp/cross/level.o" >> "$tmp/cross/level.log" 2>&1; then
+    pass=$((pass + 1))
+else
+    echo "FAIL --cpu with a level: $(cat "$tmp/cross/level.log")"
+    fail=$((fail + 1))
+fi
+
 # -O takes a level clang knows and nothing that would reach the shell as more.
 refused "-O with more than a level" "is not a level" \
     "$tmp/cross/main.sword" "-O2; touch $tmp/cross/ran" -o "$tmp/cross/prog"
