@@ -123,19 +123,75 @@ std::vector<std::string> dead_strip_link_flags(const std::string &target) {
 }
 
 // ld64 strips by atom without being asked; elsewhere a section per function
-// is what lets the linker see one.
-std::vector<std::string> dead_strip_compile_flags(const std::string &target) {
-  if (for_apple(target)) return {};
-  return {"-ffunction-sections", "-fdata-sections"};
+// is what lets the linker see one. A fused multiply-add rounds once where the
+// program rounds twice, so a machine that has the instruction would give other
+// bits than one that does not; LLVM fuses only where told it may.
+std::vector<std::string> compile_flags(const std::string &target,
+                                       const std::string &cpu) {
+  std::vector<std::string> flags;
+  if (!for_apple(target)) {
+    flags.push_back("-ffunction-sections");
+    flags.push_back("-fdata-sections");
+  }
+  if (!cpu.empty()) flags.push_back("-march=" + cpu);
+  flags.push_back("-ffp-contract=off");
+  return flags;
+}
+
+// Levels by name, the ones every compiler that uses LLVM or GCC knows, so the
+// same name gives the same instructions on every machine that builds it.
+// `native` would be whatever the building machine has.
+bool cpu_level_ok(const std::string &target, const std::string &cpu) {
+  static const char *x86[] = {"x86-64-v2", "x86-64-v3", "x86-64-v4"};
+  static const char *arm[] = {
+      "armv8.1-a", "armv8.2-a", "armv8.3-a", "armv8.4-a", "armv8.5-a",
+      "armv8.6-a", "armv8.7-a", "armv8.8-a", "armv8.9-a", "armv9-a",
+      "armv9.1-a", "armv9.2-a", "armv9.3-a", "armv9.4-a", "armv9.5-a"};
+  std::string arch = target.substr(0, target.find('-'));
+  if (target.empty()) {
+#if defined(__x86_64__)
+    arch = "x86_64";
+#else
+    arch = "aarch64";
+#endif
+  }
+  bool on_x86 = arch == "x86_64" || arch == "amd64";
+  bool on_arm = arch == "aarch64" || arch == "arm64" || arch == "arm64e";
+  if (cpu == "native") {
+    fprintf(stderr,
+            "shield: '--cpu=native' depends on the machine that builds; name a"
+            " level such as %s\n",
+            on_arm ? "armv8.2-a" : "x86-64-v3");
+    return false;
+  }
+  for (const char *level : x86)
+    if (cpu == level) {
+      if (on_x86) return true;
+      fprintf(stderr, "shield: '%s' is a level of x86-64, and this build is"
+                      " for %s\n", cpu.c_str(), arch.c_str());
+      return false;
+    }
+  for (const char *level : arm)
+    if (cpu == level) {
+      if (on_arm) return true;
+      fprintf(stderr, "shield: '%s' is a level of arm64, and this build is"
+                      " for %s\n", cpu.c_str(), arch.c_str());
+      return false;
+    }
+  fprintf(stderr,
+          "shield: '%s' is not a level; on x86-64 x86-64-v2, -v3 or -v4, on"
+          " arm64 armv8.1-a to armv8.9-a or armv9-a to armv9.5-a\n",
+          cpu.c_str());
+  return false;
 }
 
 bool compile_split(const IrModule &mod, const std::string &opt_level,
-                   const std::string &target, const std::string &scratch,
+                   const std::string &target, const std::string &cpu,
+                   const std::string &scratch,
                    std::vector<std::string> &objects) {
   std::vector<std::string> flags = {"-O" + opt_level, "-Wno-override-module"};
   if (!target.empty()) flags.push_back("--target=" + target);
-  for (const std::string &f : dead_strip_compile_flags(target))
-    flags.push_back(f);
+  for (const std::string &f : compile_flags(target, cpu)) flags.push_back(f);
   std::string how = clang_version();
   for (const std::string &f : flags) how += f + "\n";
 

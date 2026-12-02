@@ -2221,6 +2221,7 @@ shield test <file.sword | directory> [options]
   --link <arg>    an object, a library or a linker option; one per --link
   --static        link the libraries `extern` names from their archives
   --target=<t>    build for another machine, a 64-bit LLVM triple
+  --cpu=<level>   use the instructions of a later level of the machine
   -c              stop at the object file, linking nothing
   --mode=<m>      debug | safe | fast | small, default safe
   -O<level>       override the optimisation level
@@ -2252,6 +2253,16 @@ is that inlining stops at the edge of a package, and a hot loop around a small
 call into another one can run several times slower. It is meant for the
 edit-and-run cycle, not for the binary you ship. An object nothing has used for
 thirty days is removed by a later build, and `shield clean` removes them all.
+
+A program is built for the base level of its architecture, which every x86-64
+or arm64 machine runs; on Apple's arm64 that is the M1. `--cpu=<level>` lets
+LLVM use a later level's instructions: `x86-64-v2`, `x86-64-v3` or `x86-64-v4`
+on x86-64, where v3 brings AVX2, and `armv8.1-a` to `armv8.9-a` or `armv9-a` to
+`armv9.5-a` on arm64. The binary then runs only on machines that have that
+level, and gives the same numbers as one built for the base: shield never lets
+LLVM fuse a multiply and an add into one instruction, which would round once
+where the program rounds twice. There is no `--cpu=native`, since what it would
+mean depends on the machine that builds.
 
 A library named by `extern "name"` is linked without being mentioned here (see
 [C libraries](#c-libraries)). `--link` reaches the linker for the rest — an
