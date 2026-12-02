@@ -732,7 +732,7 @@ struct Emitter {
     if (!declared.count("abort"))
       fputs("declare void @abort()\n", out);
     fputs("\ndefine internal void @sword_panic(ptr %msg, i64 %len, i64 %line)"
-          " noreturn #0 {\n"
+          " noreturn cold #0 {\n"
           "bb0:\n"
           "  %buf = alloca [96 x i8]\n"
           "  %digits = alloca [24 x i8]\n"
