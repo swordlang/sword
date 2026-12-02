@@ -70,6 +70,9 @@ void usage() {
         "                 their archives (lib<name>.a)\n"
         "  --target=<t>   build for another machine, a 64-bit LLVM triple such\n"
         "                 as x86_64-unknown-linux-gnu\n"
+        "  --cpu=<level>  use the instructions of a named level: x86-64-v2,\n"
+        "                 -v3, -v4; armv8.1-a to armv8.9-a, armv9-a to\n"
+        "                 armv9.5-a (default: the architecture's base)\n"
         "  -c             stop at the object file, linking nothing\n"
         "  --mode=<m>     debug | safe | fast | small (default safe)\n"
         "                 debug and safe check bounds and integer overflow\n"
@@ -233,7 +236,7 @@ bool sixty_four_bits(const std::string &target) {
 // also where LLVM's own optimization pipeline runs.
 bool assemble(const std::string &ll_path, const std::string &out_path,
               const std::string &opt_level, const std::string &target,
-              bool object_only, const std::string &runtime,
+              const std::string &cpu, bool object_only, const std::string &runtime,
               const std::vector<std::string> &link) {
   // The archive only contributes objects the program actually references, so
   // a program that never spawns links nothing from it.
@@ -241,7 +244,7 @@ bool assemble(const std::string &ll_path, const std::string &out_path,
   // read as an archive and not as more LLVM IR.
   std::string cmd = "clang " + quoted("-O" + opt_level) + " -Wno-override-module";
   if (!target.empty()) cmd += " --target=" + quoted(target);
-  for (const std::string &f : dead_strip_compile_flags(target))
+  for (const std::string &f : compile_flags(target, cpu))
     cmd += " " + quoted(f);
   cmd += " -x ir " + quoted(ll_path);
   if (object_only) {
@@ -290,7 +293,7 @@ bool link_objects(const std::vector<std::string> &objects,
 
 bool build_whole(const IrModule &mod, const std::string &output,
                  const std::string &opt_level, const std::string &target,
-                 bool object_only, const std::string &runtime,
+                 const std::string &cpu, bool object_only, const std::string &runtime,
                  const std::vector<std::string> &link_args) {
   std::string ll_path = output + ".ll";
   FILE *ll = fopen(ll_path.c_str(), "w");
@@ -300,15 +303,15 @@ bool build_whole(const IrModule &mod, const std::string &output,
   }
   emit_llvm(mod, ll);
   fclose(ll);
-  bool ok = assemble(ll_path, output, opt_level, target, object_only, runtime,
-                     link_args);
+  bool ok = assemble(ll_path, output, opt_level, target, cpu, object_only,
+                     runtime, link_args);
   unlink(ll_path.c_str());
   return ok;
 }
 
 bool build_split(const IrModule &mod, const std::string &output,
                  const std::string &opt_level, const std::string &target,
-                 const std::string &runtime,
+                 const std::string &cpu, const std::string &runtime,
                  const std::vector<std::string> &link_args) {
   Scratch units;
   if (!units.make()) {
@@ -316,7 +319,7 @@ bool build_split(const IrModule &mod, const std::string &output,
     return false;
   }
   std::vector<std::string> objects;
-  return compile_split(mod, opt_level, target, units.dir, objects) &&
+  return compile_split(mod, opt_level, target, cpu, units.dir, objects) &&
          link_objects(objects, output, target, runtime, link_args);
 }
 
@@ -617,6 +620,7 @@ int main(int argc, char **argv) {
   const char *split_env = getenv("SWORD_SPLIT");
   bool split = split_env && !strcmp(split_env, "1");
   std::string target;       // --target: empty for this machine
+  std::string cpu;          // --cpu: empty for the architecture's base level
   bool object_only = false; // -c
   std::string output = "a.out";
   Stage stage = STAGE_BINARY;
@@ -656,6 +660,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(arg, "--split")) split = true;
     else if (!strncmp(arg, "--target=", 9)) target = arg + 9;
     else if (!strcmp(arg, "--target") && i + 1 < argc) target = argv[++i];
+    else if (!strncmp(arg, "--cpu=", 6)) cpu = arg + 6;
     else if (!strcmp(arg, "-c")) object_only = true;
     else if (!strncmp(arg, "-O", 2) && arg[2]) opt_level = arg + 2;
     else if (!strncmp(arg, "--mode=", 7)) {
@@ -753,6 +758,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (!target.empty() && !sixty_four_bits(target)) return 1;
+  if (!cpu.empty() && !cpu_level_ok(target, cpu)) return 1;
   if (testing && (object_only || !target.empty())) {
     fprintf(stderr, "shield: test runs what it builds, so it builds for this"
                     " machine and links it\n");
@@ -872,10 +878,10 @@ int main(int argc, char **argv) {
   std::vector<std::string> link_args;
   if (!link_arguments(request, link_args)) return 1;
   bool built = split && !object_only
-                   ? build_split(mod, output, opt_level, target, runtime,
-                                 link_args)
-                   : build_whole(mod, output, opt_level, target, object_only,
-                                 runtime, link_args);
+                   ? build_split(mod, output, opt_level, target, cpu,
+                                 runtime, link_args)
+                   : build_whole(mod, output, opt_level, target, cpu,
+                                 object_only, runtime, link_args);
   if (!built) return 1;
   if (!testing) return 0;
 

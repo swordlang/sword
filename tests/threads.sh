@@ -18,6 +18,7 @@
 #   SWORD_COUNTS  the pool sizes to try   (default: 1 2 3 4 8 16)
 #   SWORD_ROUNDS  runs at each size       (default: 1)
 #   SWORD_ANSWERS where to write the answers (default: nowhere)
+#   SWORD_FLAGS   options for every build, such as --cpu=x86-64-v3
 set -u
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -38,7 +39,8 @@ for src in "$root"/tests/*.sword; do
     varies=$(sed -n 's|^// output-varies: *||p' "$src" | head -1)
     differs=$(sed -n 's|^// output-differs: *||p' "$src" | head -1)
 
-    if ! "$shield" "$src" -o "$tmp/$name" > "$tmp/$name.log" 2>&1; then
+    # shellcheck disable=SC2086 # several options, split on purpose
+    if ! "$shield" ${SWORD_FLAGS:-} "$src" -o "$tmp/$name" > "$tmp/$name.log" 2>&1; then
         echo "FAIL $name: compilation failed"
         sed 's/^/     /' "$tmp/$name.log"
         fail=$((fail + 1))
@@ -96,7 +98,7 @@ for pkg in "$root"/std/*/; do
         round=0
         while [ "$round" -lt "$rounds" ]; do
             if ! SWORD_THREADS=$threads perl -e 'alarm 120; exec @ARGV' \
-                    "$shield" test "$pkg" > "$tmp/std.out" 2>&1; then
+                    "$shield" test ${SWORD_FLAGS:-} "$pkg" > "$tmp/std.out" 2>&1; then
                 bad="$bad $threads"
                 sed 's/^/     /' "$tmp/std.out" > "$tmp/std.failed"
             fi
