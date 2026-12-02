@@ -150,15 +150,25 @@ too, rather than leaving every register to a function written in C:
   an `atomic[T]` is, so the compiler never reorders or drops an access;
 - `packed struct`, with fields as wide as the bits they hold — `mode u2` — for
   registers and wire formats that are fields of bits;
-- `interrupt func`, checked the way `det` is: a handler that allocates, takes a
-  lock or waits does not compile, and the vector table is built from the
-  handlers themselves;
+- interrupt handlers attached the way a task is started. A handler is a
+  function with parameters, attached inside a `scope` with the memory it uses
+  written on that line, as a `spawn` is, so it needs no global to reach
+  anything; it answers its interrupt until the scope's closing brace. The race
+  checker sees it as one more task beside the rest of the scope. A handler
+  that allocates, takes a lock or waits does not compile, checked the way
+  `det` is, and the vector table is built from the handlers themselves;
 - `asm` for the few instructions nothing else can say, such as `wfi`;
 - placing code and data in a named section, and constants that are whole arrays
   and structs, kept in flash instead of copied into RAM.
 
 On the other side of the scale, the HTTP client keeps a pool of connections per
 host instead of one, and can send a body in chunks as the server already does.
+
+The race checker learns fields. Two tasks writing different fields of one
+struct, `spawn fill(p.a[..], 1)` beside `spawn fill(p.b[..], 2)`, are refused
+today, though anyone reading them sees they never meet; Polish takes them as
+apart. A checker that refuses a safe program teaches people to distrust it, so
+what it can tell apart it should.
 
 Polish also takes what Temper left:
 
@@ -232,7 +242,15 @@ asks for:
 - a function the compiler confirms has no bounds check left in it, for the
   kernel that has to stay fast;
 - loops whose bound is proved, inferred as `det` is, which is what an estimate
-  of the worst-case running time needs to start from.
+  of the worst-case running time needs to start from;
+- reading memory after it was freed, caught, with no annotation and no new kind
+  of reference. An arena becomes a block, `arena a { ... }`: its closing brace
+  frees everything taken from it, and what comes from it cannot leave the
+  block, the check the compiler already makes for a function's own frame. What
+  dies one piece at a time goes to an allocator that keeps a generation in each
+  block and in each pointer to it, compared on use the way a bounds check is.
+  Growing a list and `Reset` on an arena count as freeing, so a pointer kept
+  from before either is caught too.
 
 Certification itself is a process, not a compiler, and stays out of scope.
 
@@ -271,7 +289,9 @@ and Intel cards and the GPUs inside embedded chips.
   discipline cryptographic code needs, done by the compiler instead of by
   review — on a server holding keys, and on a board an attacker can put an
   oscilloscope on.
-- Generic methods.
+- Generic methods, and generic interfaces. `interface Order[T] { Less(a T, b T)
+  bool }` lets `collections.SortBy(xs, &order)` sort by something known only at
+  run time, such as the distance to a point read from the input.
 - `link[Node, u16]`, a link stored as a narrow offset from where it sits instead
   of a full address: a tree of small nodes in half the memory, and a structure
   that means the same wherever it is copied, flash included.
