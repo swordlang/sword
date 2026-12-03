@@ -31,7 +31,7 @@ fi
 # The concurrency tests: everything that spawns, waits, locks or serves.
 concurrent="blocking parallel scope atomics shared http router httpmany deadline
 testparallel files metrics channels chunked graceful signals libcnames tls https
-filepool static clientreply lockpark dialreuse dialrefused lockread httpwritefail
+filepool static clientreply lockpark dialreuse dialrefused lockread httpwritefail httpgrow
 lockreadmany externblocking boundsprovenmut parallelcontinue floatlanes
 selectlock parallelinvariants parallelunwalked overflowlate parallelshort
 parallelnested parallelpieces parallelpiecesread returnedlegal

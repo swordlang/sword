@@ -19,6 +19,13 @@ error NotStreamable = "this response has no connection to stream to"
 // 33 KiB. Pooling the arena instead would save one more page, at the price of a
 // lock on the hottest path in the server.
 const ArenaSize = 16384
+// The most a request's body may come to, unless the server says otherwise.
+// nginx's default too. Only a server that grows reaches it: the arena runs out
+// long before.
+const DefaultMaxBody = 1048576
+// A body up to this size goes out in the same write as the head; a larger one
+// is written on its own rather than copied after it.
+const SmallBody = 1024
 // Most connections at once. Past this the server stops accepting and lets the
 // kernel's backlog hold the rest, which is what backpressure looks like from
 // the outside: a queue rather than a collapse.
@@ -370,9 +377,25 @@ func parseRequestLine(text string, mut req *Request) !void {
     req.RawQuery = split.RawQuery
 }
 
-// Returns how many bytes of `buf` the request occupies, or zero when the peer
-// closed before sending anything.
-func readRequest(c net.Stream, mut buf []u8, mut req *Request) !u64 {
+// A buffer of `want` bytes holding the first `have` of `room`. The one it
+// replaces is given back unless it is the first, of `MaxHead` bytes, which the
+// request's head was parsed in and still points into.
+func enlarge(mut a mem.Allocator, room []u8, have u64, want u64) ![]u8 {
+    mut bigger := mem.Alloc[u8](a, want) orelse return error.BodyTooLarge
+    for i in 0..have {
+        bigger[i] = room[i]
+    }
+    if room.len > MaxHead {
+        mem.Free(a, room)
+    }
+    return bigger
+}
+
+// Returns how many bytes the request occupies, or zero when the peer closed
+// before sending anything. A body that does not fit moves the request to a
+// larger buffer, up to `most` bytes of body, when the allocator has one.
+func readRequest(c net.Stream, mut a mem.Allocator, mut buf []u8, most u64,
+                 mut req *Request) !u64 {
     mut have u64 = 0
     mut head u64 = 0
     for {
@@ -401,16 +424,21 @@ func readRequest(c net.Stream, mut buf []u8, mut req *Request) !u64 {
     try parseHeaders(cut.rest, &req.Headers)
 
     if isChunked(&req.Headers) {
-        got := try readChunked(c, buf, head, have)
-        req.Body = buf[head..head+got.body]
+        // Room for the whole body and one more size line after it.
+        mut got := try readChunked(c, a, buf, head, have, most,
+                               head + most + MaxHead)
+        req.Body = got.buf[head..head+got.body]
         return got.used
     }
 
     want := try bodyLength(&req.Headers)
-    // Against the room left, never added to where the head ends: the length is
-    // the client's to choose, and a sum with it can overflow.
-    if want > buf.len - head {
+    // Against the limit and the room left, never added to where the head ends:
+    // the length is the client's to choose, and a sum with it can overflow.
+    if want > most {
         return error.BodyTooLarge
+    }
+    if want > buf.len - head {
+        buf = try enlarge(a, buf, have, head + want)
     }
     for have < head + want {
         n := try c.Read(buf[have..buf.len])
@@ -423,66 +451,107 @@ func readRequest(c net.Stream, mut buf []u8, mut req *Request) !u64 {
     return head + want
 }
 
-// What a decoded chunked body came to, and how much of the buffer it took. Two
-// numbers rather than a pointer parameter: the framing is interleaved with the
-// data, so the caller cannot work the second one out from the first.
+// What a decoded chunked body came to, how much of the buffer it took, and the
+// buffer, which is a larger one when the body needed more room. The framing is
+// interleaved with the data, so the caller cannot work the second number out
+// from the first.
 struct chunked {
     body u64
     used u64
+    buf  []u8
+}
+
+// Where a chunked body stands in its buffer: decoded bytes end at `out`, the
+// next unread byte is at `at`, and `have` bytes have arrived.
+struct unchunking {
+    buf  []u8
+    out  u64
+    at   u64
+    have u64
+}
+
+// Makes room in a full buffer. First the framing already read past goes,
+// moving what is still to decode down to where decoded bytes end; if that frees
+// nothing, the body moves to a buffer twice the size, no larger than `limit`,
+// when there is an allocator to ask.
+func makeRoom(mut a ?mem.Allocator, mut p unchunking,
+              limit u64) !unchunking {
+    mut q := p
+    if q.at > q.out {
+        left := q.have - q.at
+        for i in 0..left {
+            q.buf[q.out + i] = q.buf[q.at + i]
+        }
+        q.have = q.out + left
+        q.at = q.out
+        return q
+    }
+    mut more := a orelse return error.BodyTooLarge
+    if q.buf.len >= limit {
+        return error.BodyTooLarge
+    }
+    mut want := q.buf.len * 2
+    if want > limit {
+        want = limit
+    }
+    q.buf = try enlarge(more, q.buf, q.have, want)
+    return q
 }
 
 // Decodes a chunked body in place. A chunk's bytes always sit further along than
 // where they end up, because the framing before them is dropped, so this can
-// compact as it goes without a second buffer.
-func readChunked(c net.Stream, mut buf []u8, head u64,
-                 already u64) !chunked {
-    mut have := already
-    mut out := head // where decoded bytes land
-    mut at := head  // where the next size line starts
+// compact as it goes without a second buffer. Out of room, it compacts first
+// and only then asks `a`, if there is one, for a larger buffer.
+func readChunked(c net.Stream, mut a ?mem.Allocator, mut buf []u8, head u64,
+                 already u64, most u64, limit u64) !chunked {
+    mut p := unchunking{buf: buf, out: head, at: head, have: already}
 
     for {
-        mut stop := lineEnd(string(buf[0..have]), at)
+        mut stop := lineEnd(string(p.buf[0..p.have]), p.at)
         for stop == 0 {
-            if have >= buf.len {
-                return error.HeadTooLarge
+            if p.have >= p.buf.len {
+                p = try makeRoom(a, p, limit)
+                stop = lineEnd(string(p.buf[0..p.have]), p.at)
+                continue
             }
-            n := try c.Read(buf[have..buf.len])
+            n := try c.Read(p.buf[p.have..p.buf.len])
             if n == 0 {
                 return error.Truncated
             }
-            have += n
-            stop = lineEnd(string(buf[0..have]), at)
+            p.have += n
+            stop = lineEnd(string(p.buf[0..p.have]), p.at)
         }
 
-        size := try chunkSize(string(buf[at..stop]))
-        at = stop + 2
+        size := try chunkSize(string(p.buf[p.at..stop]))
+        p.at = stop + 2
 
         // The last chunk is empty; what follows is trailers nobody reads and
         // the blank line, neither of which the body needs.
         if size == 0 {
-            return chunked{body: out - head, used: have}
+            return chunked{body: p.out - head, used: p.have, buf: p.buf}
         }
-        if size > buf.len - out {
+        if size > most - (p.out - head) {
             return error.BodyTooLarge
         }
 
-        for have < at + size + 2 {
-            if have >= buf.len {
-                return error.BodyTooLarge
+        for p.have < p.at + size + 2 {
+            if p.have >= p.buf.len {
+                p = try makeRoom(a, p, limit)
+                continue
             }
-            n := try c.Read(buf[have..buf.len])
+            n := try c.Read(p.buf[p.have..p.buf.len])
             if n == 0 {
                 return error.Truncated
             }
-            have += n
+            p.have += n
         }
         for i in 0..size {
-            buf[out + i] = buf[at + i]
+            p.buf[p.out + i] = p.buf[p.at + i]
         }
-        out += size
-        at += size + 2
+        p.out += size
+        p.at += size + 2
     }
-    return chunked{body: out - head, used: have}
+    return chunked{body: p.out - head, used: p.have, buf: p.buf}
 }
 
 // HTTP/1.1 keeps the connection open unless told otherwise; HTTP/1.0 is the
@@ -528,60 +597,157 @@ func writeResponse(c net.Stream, mut res *Response, keep bool,
 
     try writeHeaders(out, &res.Headers)
     try out.WriteString("\r\n")
-    try out.Write(res.body.Bytes())
+    if res.body.Len() <= SmallBody {
+        try out.Write(res.body.Bytes())
+        try c.Write(out.Bytes())
+        return
+    }
+    // Copying a large body after the head would need as much room again.
     try c.Write(out.Bytes())
+    try c.Write(res.body.Bytes())
 }
 
-func handleConn(c net.Stream, h Handler, mut a mem.Allocator,
-                s *Server, from string, peer string) !void {
-    mut buf := mem.Alloc[u8](a, MaxHead) orelse return error.OutOfMemory
-    mut out := try bytes.New(a, 1024)
-    mut body := try bytes.New(a, 1024)
+// Says why a request was turned away, when there is a status for it, before the
+// connection closes. Nothing after it on the connection could be read: the rest
+// of the request is still on its way.
+func refuse(c net.Stream, e error) {
+    mut answer := ""
+    if e == error.HeadTooLarge || e == error.TooManyHeaders {
+        answer = "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+    }
+    if e == error.BodyTooLarge {
+        answer = "HTTP/1.1 413 Payload Too Large\r\n"
+    }
+    if answer.len == 0 {
+        return
+    }
+    c.WriteString(answer) catch {
+        return
+    }
+    c.WriteString("Content-Length: 0\r\nConnection: close\r\n\r\n") catch {}
+}
 
+// The most heap blocks a connection holds at once: the request's buffer, the
+// two its answer is built in, and one more while a buffer is being moved to a
+// larger one, with room to spare.
+const HeapBlocks = 8
+
+struct heapBlock {
+    at [*]u8
+    n  u64
+}
+
+// A connection's memory: its arena first and then, when the server grows, the
+// C heap, a `System` of the connection's own. Each heap block is noted, so the
+// end of a turn gives back whatever is left, however the turn ended.
+struct spill {
+    arena  mem.Arena
+    room   []u8
+    heap   mem.System
+    grow   bool
+    blocks [HeapBlocks]heapBlock
+    count  u64
+}
+
+func (mut m *spill) Alloc(n u64, align u64) ?[*]u8 {
+    if p := m.arena.Alloc(n, align) {
+        return p
+    }
+    if !m.grow || m.count == HeapBlocks {
+        return nil
+    }
+    mut p := m.heap.Alloc(n, align) orelse return nil
+    m.blocks[m.count] = heapBlock{at: p, n: n}
+    m.count += 1
+    return p
+}
+
+func (mut m *spill) Release(mut p [*]u8, n u64) {
+    for i in 0..m.count {
+        if m.blocks[i].at == p {
+            m.heap.Release(p, n)
+            m.count -= 1
+            m.blocks[i] = m.blocks[m.count]
+            return
+        }
+    }
+}
+
+// Gives back everything the turn took. The arena only needs its offset back at
+// the start; what came from the heap has to be freed.
+func (mut m *spill) reclaim() {
+    for i in 0..m.count {
+        mut at := m.blocks[i].at
+        m.heap.Release(at, m.blocks[i].n)
+    }
+    m.count = 0
+    m.arena.Reset()
+}
+
+func handleConn(c net.Stream, h Handler, mut m *spill, s *Server,
+                from string, peer string) !void {
     for {
         // One deadline per turn, covering the wait for a request and the
         // serving of it. An idle connection is dropped when it runs out, which
         // is what a keep-alive idle timeout is.
         c.SetDeadline(time.Now().Add(time.Seconds(RequestTimeout))) catch {}
 
-        mut req := newRequest(buf, from, peer)
-        got := try readRequest(c, buf, &req)
-        if got == 0 {
-            return
+        keep := serveTurn(c, h, m, s, from, peer) catch |e| {
+            m.reclaim()
+            return e
         }
-
-        body.Reset()
-        mut res := Response{Status: 200, Headers: NewHeaders(), body: body,
-                            conn: c, sent: false, chunked: false, first: nil}
-        mut failed := false
-        h.Serve(&req, &res) catch {
-            failed = true
-        }
-        // A write that failed is the handler failing too, said once here so the
-        // handler need not say it at every write.
-        if res.first != nil {
-            failed = true
-        }
-        if failed {
-            s.failed.Add(1)
-            // The head has gone and the client has part of an answer: nothing
-            // that follows on this connection could be trusted to line up.
-            if res.sent {
-                s.served.Add(1)
-                return
-            }
-            res.Status = 500
-            res.body.Reset()
-        }
-        s.served.Add(1)
-        body = res.body
-
-        keep := wantsKeepAlive(&req)
-        try writeResponse(c, &res, keep, &out)
+        // Between requests a connection holds its arena and nothing else.
+        m.reclaim()
         if !keep {
             return
         }
     }
+}
+
+// One request and its answer, everything taken from `m`. Says whether the
+// connection stays open.
+func serveTurn(c net.Stream, h Handler, mut m *spill, s *Server,
+               from string, peer string) !bool {
+    mut buf := mem.Alloc[u8](m, MaxHead) orelse return error.OutOfMemory
+    mut out := try bytes.New(m, 2 * SmallBody)
+    mut body := try bytes.New(m, SmallBody)
+
+    mut req := newRequest(buf, from, peer)
+    got := readRequest(c, m, buf, s.MaxBody, &req) catch |e| {
+        refuse(c, e)
+        return e
+    }
+    if got == 0 {
+        return false
+    }
+
+    mut res := Response{Status: 200, Headers: NewHeaders(), body: body,
+                        conn: c, sent: false, chunked: false, first: nil}
+    mut failed := false
+    h.Serve(&req, &res) catch {
+        failed = true
+    }
+    // A write that failed is the handler failing too, said once here so the
+    // handler need not say it at every write.
+    if res.first != nil {
+        failed = true
+    }
+    if failed {
+        s.failed.Add(1)
+        // The head has gone and the client has part of an answer: nothing
+        // that follows on this connection could be trusted to line up.
+        if res.sent {
+            s.served.Add(1)
+            return false
+        }
+        res.Status = 500
+        res.body.Reset()
+    }
+    s.served.Add(1)
+
+    keep := wantsKeepAlive(&req)
+    try writeResponse(c, &res, keep, &out)
+    return keep
 }
 
 struct Server {
@@ -596,13 +762,21 @@ struct Server {
     accepted atomic[u64]
     served   atomic[u64]
     failed   atomic[u64]
+    // Past its arena, a connection may take memory from the C heap, each
+    // connection its own, given back after every request. Off unless the
+    // program turns it on, since nothing allocates without being asked.
+    Grow bool
+    // The most a request's body may come to. Without `Grow` the arena runs
+    // out first.
+    MaxBody u64
 }
 
 // Loopback only, which is what a test wants and not what a server does.
 func Listen(port i32) !Server {
     return Server{listener: try net.Listen(port), secure: nil,
                   live: atomic[u64](0), accepted: atomic[u64](0),
-                  served: atomic[u64](0), failed: atomic[u64](0)}
+                  served: atomic[u64](0), failed: atomic[u64](0),
+                  Grow: false, MaxBody: DefaultMaxBody}
 }
 
 // The same, with TLS. The certificate chain and its key are PEM files, read once
@@ -615,7 +789,8 @@ func ListenTLS(port i32, certFile string, keyFile string) !Server {
     ctx := try tls.ServerContext(certFile, keyFile)
     return Server{listener: try net.Listen(port), secure: ctx,
                   live: atomic[u64](0), accepted: atomic[u64](0),
-                  served: atomic[u64](0), failed: atomic[u64](0)}
+                  served: atomic[u64](0), failed: atomic[u64](0),
+                  Grow: false, MaxBody: DefaultMaxBody}
 }
 
 // The address to bind, empty meaning every interface. `share` lets another
@@ -624,7 +799,8 @@ func ListenTLS(port i32, certFile string, keyFile string) !Server {
 func ListenOn(host string, port i32, share bool) !Server {
     return Server{listener: try net.ListenOn(host, port, share), secure: nil,
                   live: atomic[u64](0), accepted: atomic[u64](0),
-                  served: atomic[u64](0), failed: atomic[u64](0)}
+                  served: atomic[u64](0), failed: atomic[u64](0),
+                  Grow: false, MaxBody: DefaultMaxBody}
 }
 
 // Both at once, which is what a server on a real address actually wants.
@@ -648,7 +824,8 @@ func ListenWith(port i32, conf tls.ServerConfig) !Server {
     ctx := try tls.ServerContextWith(conf)
     return Server{listener: try net.Listen(port), secure: ctx,
                   live: atomic[u64](0), accepted: atomic[u64](0),
-                  served: atomic[u64](0), failed: atomic[u64](0)}
+                  served: atomic[u64](0), failed: atomic[u64](0),
+                  Grow: false, MaxBody: DefaultMaxBody}
 }
 
 func ListenOnWith(host string, port i32, share bool,
@@ -656,7 +833,8 @@ func ListenOnWith(host string, port i32, share bool,
     ctx := try tls.ServerContextWith(conf)
     return Server{listener: try net.ListenOn(host, port, share), secure: ctx,
                   live: atomic[u64](0), accepted: atomic[u64](0),
-                  served: atomic[u64](0), failed: atomic[u64](0)}
+                  served: atomic[u64](0), failed: atomic[u64](0),
+                  Grow: false, MaxBody: DefaultMaxBody}
 }
 
 // Whether this server handshakes before it reads.
@@ -714,7 +892,9 @@ func (mut s *Server) Free() {
 func serveConn(c net.Conn, h Handler, s *Server) !void {
     mut conn := c
     mut backing := [ArenaSize]u8{}
-    mut arena := mem.NewArena(backing[..])
+    mut memory := spill{arena: mem.NewArena(backing[..]), room: backing[..],
+                        heap: mem.NewSystem(), grow: s.Grow,
+                        blocks: [HeapBlocks]heapBlock{}, count: 0}
     conn.SetTimeout(time.Seconds(DefaultTimeout)) catch {}
 
     // Asked once, on the task's own stack: the address does not change and the
@@ -725,7 +905,7 @@ func serveConn(c net.Conn, h Handler, s *Server) !void {
 
     // Nobody was asked for a certificate on this path, so there is no name to
     // report.
-    handleConn(&conn, h, &arena, s, from, "") catch {}
+    handleConn(&conn, h, &memory, s, from, "") catch {}
     conn.Close()
     s.live.Sub(1)
 }
@@ -747,7 +927,9 @@ func serveTLS(c net.Conn, ctx tls.Context, h Handler, s *Server) !void {
         return
     }
     mut backing := [ArenaSize]u8{}
-    mut arena := mem.NewArena(backing[..])
+    mut memory := spill{arena: mem.NewArena(backing[..]), room: backing[..],
+                        heap: mem.NewSystem(), grow: s.Grow,
+                        blocks: [HeapBlocks]heapBlock{}, count: 0}
     conn.SetTimeout(time.Seconds(DefaultTimeout)) catch {}
 
     mut room := [24]u8{}
@@ -760,7 +942,7 @@ func serveTLS(c net.Conn, ctx tls.Context, h Handler, s *Server) !void {
     mut subject := [256]u8{}
     who := conn.PeerName(subject[..]) orelse ""
 
-    handleConn(&conn, h, &arena, s, from, who) catch {}
+    handleConn(&conn, h, &memory, s, from, who) catch {}
     conn.Close()
     s.live.Sub(1)
 }
