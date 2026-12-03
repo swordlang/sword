@@ -134,11 +134,14 @@ func askHeader(port i32, value []u8, mut buf []u8) !Answer {
 
 func drive(grown i32, plain i32, mut a mem.Allocator, mut out []u64) !void {
     mut body := mem.Alloc[u8](a, 200001) orelse return error.OutOfMemory
+    defer mem.Free(a, body)
     for i in 0..body.len {
         body[i] = u8(97 + i % 26)
     }
     mut buf := mem.Alloc[u8](a, 300000) orelse return error.OutOfMemory
+    defer mem.Free(a, buf)
     mut w := try bytes.New(a, 256)
+    defer w.Free()
     nothing := body[0..0]
 
     // With Grow: past the arena by a lot, by length and in chunks.
@@ -246,6 +249,13 @@ func main() !int {
             try io.Printf("check {} failed\n", i)
             failed = true
         }
+    }
+    mem.Free(&heap, results)
+    // The test's own buffers come from the heap too, and a leak checker
+    // counts them like any other.
+    if heap.Live() != 0 {
+        try io.Printf("{} bytes still out\n", heap.Live())
+        failed = true
     }
     if failed {
         return 1
