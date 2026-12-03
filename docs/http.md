@@ -116,9 +116,29 @@ A failed response counts as a failed request, and is answered with a 500 if its
 head has not gone yet — or, if it has, its connection is closed, since the client
 already has part of something else.
 
-A request is capped at 32 headers and 8 KiB of head. Past that the connection is
-dropped rather than grown, which keeps a hostile client from deciding how much
-memory the server uses.
+A request is capped at 32 headers and 8 KiB of head. Past that the server
+answers 431 and closes the connection, which keeps a hostile client from
+deciding how much memory the server uses.
+
+Everything else a request and its answer need comes out of the connection's
+arena first. With nothing more said, a body that does not fit in it is answered
+with 413, and an answer that outgrows it with 500. A server that takes larger
+bodies, or builds larger answers, says so:
+
+```sword
+mut srv := try http.Listen(8080)
+srv.Grow = true            // past its arena, a connection may use the C heap
+srv.MaxBody = 8 << 20      // 1 MiB unless set
+try srv.Serve(&app)
+```
+
+Each connection then takes what it needs from the C heap, a `mem.System` of its
+own, and gives it back once the request has been answered, so an idle
+connection still costs only its arena. `MaxBody` bounds it: a thousand
+connections at the limit hold a thousand times that. `Grow` is off unless set,
+because nothing in Sword allocates without being asked to. An answer whose
+length is only known as it is written is better streamed, as below, whatever the
+setting.
 
 ## Streaming a reply
 
