@@ -148,7 +148,10 @@ func readResponse(c net.Stream, mut buf []u8) !reply {
     keep := !strings.EqualFold(out.Headers.Get("Connection"), "close")
 
     if isChunked(&out.Headers) {
-        got := try readChunked(c, buf, head, have)
+        // No larger than the buffer: a client's reply is as big as the room
+        // it was given.
+        got := try readChunked(c, nil, buf, head, have, buf.len - head,
+                               buf.len)
         out.Body = buf[head..head+got.body]
         return reply{res: out, reusable: keep}
     }

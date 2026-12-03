@@ -2154,7 +2154,12 @@ Only GET and HEAD; anything else is a 405. Both send `Last-Modified` and a weak
 `If-None-Match` and `If-Modified-Since` with 304, the tag taking precedence.
 
 Header lookup is case-insensitive. A request carries at most 32 headers and
-16 KiB of head; beyond that the connection is rejected. An accepted connection
+8 KiB of head, and is served out of the connection's 16 KiB arena. With
+`s.Grow = true`, set before `Serve`, a connection that runs out of arena takes
+memory from the C heap, its own, and gives it back after each request;
+`s.MaxBody` caps a request's body, 1 MiB by default. Too much head is answered
+with 431 and too much body with 413, and the connection closes; an answer that
+does not fit is a 500. An accepted connection
 gets a 15-second timeout, so a client that connects and says nothing releases
 its accept loop rather than holding it.
 

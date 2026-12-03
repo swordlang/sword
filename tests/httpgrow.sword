@@ -1,0 +1,265 @@
+// expect: 0
+// expect-output: httpgrow: all checks passed
+// A server with `Grow` takes a body or an answer past its arena from the heap,
+// up to `MaxBody`; one without answers what does not fit with 413, 431 or 500
+// instead of dropping the connection. Several large requests on one
+// connection check that what a turn took is given back before the next.
+
+import "std/bytes"
+import "std/http"
+import "std/io"
+import "std/mem"
+import "std/net"
+import "std/strings"
+
+struct Echo {
+    hits u64
+}
+
+func (e *Echo) Serve(req *http.Request, mut res *http.Response) !void {
+    if strings.Equal(req.Path, "/big") {
+        for i in 0..20000 {
+            res.WriteString("x")
+        }
+        res.Status = 200
+        return
+    }
+    res.Write(req.Body)
+    res.Status = 200
+}
+
+// What came back: the status, how long the body was, and whether it was the
+// body that was sent.
+struct Answer {
+    status u64
+    length u64
+    same   bool
+}
+
+// Reads one answer off `c`, its head and as much body as it says it has.
+func readAnswer(mut c *net.Conn, mut buf []u8, sent []u8) !Answer {
+    mut have u64 = 0
+    mut head u64 = 0
+    for head == 0 {
+        n := try c.Read(buf[have..buf.len])
+        if n == 0 {
+            return Answer{status: 0, length: 0, same: false}
+        }
+        have += n
+        text := string(buf[0..have])
+        at := strings.Index(text, "\r\n\r\n")
+        if at < text.len {
+            head = at + 4
+        }
+    }
+    text := string(buf[0..head])
+    status := try strings.ParseU64(text[9..12])
+    key := "Content-Length: "
+    from := strings.Index(text, key) + key.len
+    end := from + strings.IndexByte(text[from..text.len], 13)
+    length := try strings.ParseU64(text[from..end])
+    for have < head + length {
+        n := try c.Read(buf[have..buf.len])
+        if n == 0 {
+            return error.Truncated
+        }
+        have += n
+    }
+    got := buf[head..head + length]
+    mut same := got.len == sent.len
+    if same {
+        for i in 0..got.len {
+            if got[i] != sent[i] {
+                same = false
+                break
+            }
+        }
+    }
+    return Answer{status: status, length: length, same: same}
+}
+
+// Sends `body` with a length, or in chunks of 1000 bytes when `chunked`.
+func send(mut c *net.Conn, path string, body []u8, chunked bool,
+          mut w *bytes.Buffer) !void {
+    w.Reset()
+    try w.WriteString("POST ")
+    try w.WriteString(path)
+    try w.WriteString(" HTTP/1.1\r\nHost: x\r\n")
+    if !chunked {
+        try w.WriteString("Content-Length: ")
+        try w.WriteU64(body.len)
+        try w.WriteString("\r\n\r\n")
+        try c.Write(w.Bytes())
+        try c.Write(body)
+        return
+    }
+    try w.WriteString("Transfer-Encoding: chunked\r\n\r\n")
+    try c.Write(w.Bytes())
+    mut at u64 = 0
+    for at < body.len {
+        mut end := at + 1000
+        if end > body.len {
+            end = body.len
+        }
+        w.Reset()
+        try w.WriteHex(end - at)
+        try w.WriteString("\r\n")
+        try c.Write(w.Bytes())
+        try c.Write(body[at..end])
+        try c.WriteString("\r\n")
+        at = end
+    }
+    try c.WriteString("0\r\n\r\n")
+}
+
+func ask(port i32, path string, body []u8, chunked bool, mut buf []u8,
+         mut w *bytes.Buffer) !Answer {
+    mut c := try net.Dial("127.0.0.1", port)
+    send(&c, path, body, chunked, w) catch {}
+    answer := readAnswer(&c, buf, body) catch Answer{status: 0, length: 0,
+                                                     same: false}
+    c.Close()
+    return answer
+}
+
+func askHeader(port i32, value []u8, mut buf []u8) !Answer {
+    mut c := try net.Dial("127.0.0.1", port)
+    try c.WriteString("GET / HTTP/1.1\r\nHost: x\r\nX-Big: ")
+    try c.Write(value)
+    try c.WriteString("\r\n\r\n")
+    answer := try readAnswer(&c, buf, value[0..0])
+    c.Close()
+    return answer
+}
+
+func drive(grown i32, plain i32, mut a mem.Allocator, mut out []u64) !void {
+    mut body := mem.Alloc[u8](a, 200001) orelse return error.OutOfMemory
+    defer mem.Free(a, body)
+    for i in 0..body.len {
+        body[i] = u8(97 + i % 26)
+    }
+    mut buf := mem.Alloc[u8](a, 300000) orelse return error.OutOfMemory
+    defer mem.Free(a, buf)
+    mut w := try bytes.New(a, 256)
+    defer w.Free()
+    nothing := body[0..0]
+
+    // With Grow: past the arena by a lot, by length and in chunks.
+    r := try ask(grown, "/echo", body[0..100000], false, buf, &w)
+    if r.status == 200 && r.same {
+        out[0] = 1
+    }
+    r2 := try ask(grown, "/echo", body[0..100000], true, buf, &w)
+    if r2.status == 200 && r2.same {
+        out[1] = 1
+    }
+    // One byte past MaxBody, by length and in chunks.
+    if (try ask(grown, "/echo", body, false, buf, &w)).status == 413 {
+        out[2] = 1
+    }
+    if (try ask(grown, "/echo", body, true, buf, &w)).status == 413 {
+        out[3] = 1
+    }
+    big := try ask(grown, "/big", nothing, false, buf, &w)
+    if big.status == 200 && big.length == 20000 {
+        out[4] = 1
+    }
+    if (try askHeader(grown, body[0..10000], buf)).status == 431 {
+        out[5] = 1
+    }
+
+    // Ten large requests on one connection: each turn gives back what the
+    // one before took, or the heap blocks run out.
+    mut c := try net.Dial("127.0.0.1", grown)
+    mut kept u64 = 0
+    for i in 0..10 {
+        try send(&c, "/echo", body[0..50000], i == 1, &w)
+        k := try readAnswer(&c, buf, body[0..50000])
+        if k.status == 200 && k.same {
+            kept += 1
+        }
+    }
+    c.Close()
+    if kept == 10 {
+        out[6] = 1
+    }
+
+    // Without Grow: what does not fit is answered for.
+    if (try ask(plain, "/echo", body[0..20000], false, buf, &w)).status == 413 {
+        out[7] = 1
+    }
+    if (try ask(plain, "/big", nothing, false, buf, &w)).status == 500 {
+        out[8] = 1
+    }
+    if (try askHeader(plain, body[0..10000], buf)).status == 431 {
+        out[9] = 1
+    }
+    small := try ask(plain, "/echo", body[0..100], false, buf, &w)
+    if small.status == 200 && small.same {
+        out[10] = 1
+    }
+    // And without it the arena itself has to come back every turn: ten
+    // requests on one connection would not fit in it otherwise.
+    mut d := try net.Dial("127.0.0.1", plain)
+    mut fits u64 = 0
+    for i in 0..10 {
+        try send(&d, "/echo", body[0..3000], false, &w)
+        k := try readAnswer(&d, buf, body[0..3000])
+        if k.status == 200 && k.same {
+            fits += 1
+        }
+    }
+    d.Close()
+    if fits == 10 {
+        out[11] = 1
+    }
+}
+
+func serve(s *http.Server, h *Echo) !void {
+    try s.ServeWith(h, 16)
+}
+
+func run(grown i32, plain i32, mut a mem.Allocator, mut out []u64,
+         g *http.Server, p *http.Server) !void {
+    drive(grown, plain, a, out) catch |e| {
+        io.Printf("drive: {}\n", nameof(e)) catch {}
+    }
+    g.Close()
+    p.Close()
+}
+
+func main() !int {
+    mut heap := mem.NewSystem()
+    mut grown := try http.Listen(0)
+    grown.Grow = true
+    grown.MaxBody = 200000
+    mut plain := try http.Listen(0)
+    mut echo := Echo{hits: 0}
+    mut results := mem.Alloc[u64](&heap, 12) orelse return error.OutOfMemory
+
+    scope {
+        spawn serve(&grown, &echo)
+        spawn serve(&plain, &echo)
+        spawn run(grown.Port(), plain.Port(), &heap, results, &grown, &plain)
+    }
+
+    mut failed := false
+    for i in 0..results.len {
+        if results[i] != 1 {
+            try io.Printf("check {} failed\n", i)
+            failed = true
+        }
+    }
+    mem.Free(&heap, results)
+    // The test's own buffers come from the heap too, and a leak checker
+    // counts them like any other.
+    if heap.Live() != 0 {
+        try io.Printf("{} bytes still out\n", heap.Live())
+        failed = true
+    }
+    if failed {
+        return 1
+    }
+    try io.Print("httpgrow: all checks passed\n")
+    return 0
+}
