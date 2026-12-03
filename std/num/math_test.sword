@@ -106,6 +106,45 @@ func TestExpBits(mut t *testing.T) !void {
     try checkBits(t, "Exp", Exp, cases[..])
 }
 
+// Exp chooses its reduction without branching; rangedExp is fdlibm's own,
+// which branches on the range, and Exp has to give its bits. Spread over
+// [−1, 1], over everything that does not overflow, any bit pattern at all, and
+// the arguments on either side of each edge fdlibm tests the high word against.
+func TestExpAgainstRanged(mut t *testing.T) !void {
+    mut seed u64 = 0x9E3779B97F4A7C15
+    mut wrong := 0
+    for i in 0..262144 {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        b := seed ^ (seed >> 29)
+        unit := f64(b >> 11) * 1.1102230246251565e-16
+        args := [3]f64{unit * 2.0 - 1.0, unit * 1456.0 - 746.0, fromBits(b)}
+        for v in args {
+            if bitsOf(Exp(v)) != bitsOf(rangedExp(v)) && wrong < 10 {
+                t.Failf("Exp bits {}: got {} want {}", bitsOf(v),
+                        bitsOf(Exp(v)), bitsOf(rangedExp(v)))
+                wrong += 1
+            }
+        }
+    }
+    edges := [5]u64{0x3fd62e42, 0x3fd62e43, 0x3FF0A2B2, 0x3e300000, 0x40862E42}
+    for e in edges {
+        for sign in 0..2 {
+            base := (e | (u64(sign) << 31)) << 32
+            for d in 0..4096 {
+                args := [2]u64{base + u64(d), base - 1 - u64(d)}
+                for x in args {
+                    v := fromBits(x)
+                    if bitsOf(Exp(v)) != bitsOf(rangedExp(v)) && wrong < 10 {
+                        t.Failf("Exp bits {}: got {} want {}", x,
+                                bitsOf(Exp(v)), bitsOf(rangedExp(v)))
+                        wrong += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
 func TestLogBits(mut t *testing.T) !void {
     cases := [24]vector{
         vector{x: 5185309408846357871, y: 4635965883468003348},
@@ -380,4 +419,73 @@ func softSqrt(x f64) f64 {
         low |= 0x80000000
     }
     return fromBits(u64(high) << 32 | u64(low))
+}
+
+// fdlibm's e^x as it was, picking the reduction by range, under the notice
+// above; TestExpAgainstRanged holds Exp to it.
+func rangedExp(x f64) f64 {
+    hx := highOf(x)
+    negative := hx >> 31 == 1
+    ax := hx & 0x7fffffff
+    if ax >= 0x40862E42 {
+        if ax >= 0x7ff00000 {
+            if (ax & 0xfffff) | lowOf(x) != 0 {
+                return x + x
+            }
+            if negative {
+                return 0.0
+            }
+            return x
+        }
+        if x > expOver {
+            return Inf()
+        }
+        if x < expUnder {
+            return 0.0
+        }
+    }
+    mut hi := 0.0
+    mut lo := 0.0
+    mut k i64 = 0
+    mut r := x
+    if ax > 0x3fd62e42 {
+        if ax < 0x3FF0A2B2 {
+            if negative {
+                hi = x + ln2Hi
+                lo = -ln2Lo
+                k = -1
+            } else {
+                hi = x - ln2Hi
+                lo = ln2Lo
+                k = 1
+            }
+        } else {
+            mut half := 0.5
+            if negative {
+                half = -0.5
+            }
+            k = i64(invLn2 * x + half)
+            t := f64(k)
+            hi = x - t * ln2Hi
+            lo = t * ln2Lo
+        }
+        r = hi - lo
+    } else if ax < 0x3e300000 {
+        return 1.0 + x
+    }
+    t := r * r
+    c := r - t * (expP1 + t * (expP2 + t * (expP3 + t * (expP4 + t * expP5))))
+    if k == 0 {
+        return 1.0 - ((r * c) / (c - 2.0) - r)
+    }
+    y := 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+    if k >= -1021 {
+        if k == 1024 {
+            return y * 2.0 * pow2(1023)
+        }
+        return y * pow2(k)
+    }
+    // Headed for a subnormal: scale into the normal range first, so the one
+    // rounding happens on the last multiplication.
+    return y * pow2(k + 1000) * pow2(-1000)
 }
