@@ -83,3 +83,68 @@ func TestPrintedReadsBack(mut t *testing.T) !void {
         }
     }
 }
+
+// Writes v's digits into p from the end and returns where they start.
+func digitsInto(mut p []u8, v u64) u64 {
+    mut at := p.len
+    mut x := v
+    for {
+        at -= 1
+        p[at] = u8(48 + x % 10)
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    return at
+}
+
+// Eisel–Lemire answers for most text and the exact path for the rest, and
+// where it answers it must give the exact path's bits. Random digits with
+// every exponent the table covers, and integers that lie exactly halfway
+// between two doubles, which only the tie rule settles.
+func TestParseFastAgainstExact(mut t *testing.T) !void {
+    mut s u64 = 0x9E3779B97F4A7C15
+    mut p := [48]u8{}
+    mut differ u64 = 0
+    for i in 0..200000 {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        mut w := s >> (s % 64)
+        if w == 0 {
+            w = 1
+        }
+        mut at := digitsInto(p[0..24], w)
+        e := i64((s >> 20) % 661) - 345
+        mut n u64 = 24
+        p[n] = 101
+        n += 1
+        mut v u64 = 0
+        if e < 0 {
+            p[n] = 45
+            n += 1
+            v = u64(-e)
+        } else {
+            v = u64(e)
+        }
+        start := digitsInto(p[40..48], v)
+        for k in start..8 {
+            p[n] = p[40 + k]
+            n += 1
+        }
+        text := string(p[at..n])
+        if bitsOf(try ParseF64(text)) != bitsOf(try parseExact(text)) {
+            differ += 1
+        }
+        // (2m + 1)·2^k with m of 53 bits: halfway between two doubles.
+        m := (s >> 11) | (u64(1) << 52)
+        tie := (2 * m + 1) << ((s >> 3) % 10)
+        at = digitsInto(p[0..24], tie)
+        text2 := string(p[at..24])
+        if bitsOf(try ParseF64(text2)) != bitsOf(try parseExact(text2)) {
+            differ += 1
+        }
+    }
+    t.Equal(differ, u64(0))
+}
