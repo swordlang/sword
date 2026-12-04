@@ -1839,9 +1839,11 @@ struct Checker {
     if (a.is_synced || b.is_synced) return false;
     if (!a.writes && !b.writes) return false;
     if (a.by_parent && b.by_parent) return false;
-    // A piece is one memory within a turn of its partition loop, so two tasks
-    // given it then overlap, unless only one of them can be started.
-    if (a.chunk && a.chunk == b.chunk && apart(a, b)) return false;
+    // Two branches of one `if` or `switch` never both run, so two uses in
+    // different arms cannot overlap, whatever memory they are on. A piece is
+    // one memory within a turn of its partition loop, so two tasks given it
+    // then overlap, unless only one of them can be started.
+    if (apart(a, b)) return false;
     return true;
   }
 

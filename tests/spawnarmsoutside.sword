@@ -1,0 +1,20 @@
+// expect-error: this writes 'a' while it is already written concurrently
+// Only uses in different arms of one `if` exclude each other. A spawn outside
+// the `if` runs whichever arm is taken, so it still meets the one inside it.
+
+func count(xs []i64, mut out *i64) {
+    *out = i64(xs.len)
+}
+
+func main() int {
+    xs := [8]i64{}
+    mut a := 0
+    wide := xs.len > 4
+    scope {
+        spawn count(xs[0..4], &a)
+        if wide {
+            spawn count(xs[4..8], &a)
+        }
+    }
+    return int(a)
+}
