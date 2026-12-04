@@ -118,6 +118,13 @@ const expUnder = -7.45133219101941108420e+02
 // e^x. The argument is cut to k·ln2 + r with |r| ≤ ln2/2, ln2 carried in two
 // pieces so the cut loses nothing; e^r comes from a rational approximation, and
 // 2^k goes into the exponent.
+//
+// fdlibm picks k by range: 0 below ln2/2, ±1 below 3·ln2/2, rounded above. The
+// three are computed here the one way and k is chosen, not branched on, since
+// arguments spread over [−1, 1] cross both edges at random. Each comes out bit
+// for bit as fdlibm's: with k = 0, x − 0·ln2Hi is x and 0·ln2Lo is 0, and
+// (r·c)/(c − 2) is exactly −(r·c)/(2 − c); with k = ±1, x − k·ln2Hi is the
+// same sum. The edges are fdlibm's high-word tests, so the same k comes out.
 det func Exp(x f64) f64 {
     hx := highOf(x)
     negative := hx >> 31 == 1
@@ -139,40 +146,28 @@ det func Exp(x f64) f64 {
             return 0.0
         }
     }
-    mut hi := 0.0
-    mut lo := 0.0
-    mut k i64 = 0
-    mut r := x
-    if ax > 0x3fd62e42 {
-        if ax < 0x3FF0A2B2 {
-            if negative {
-                hi = x + ln2Hi
-                lo = -ln2Lo
-                k = -1
-            } else {
-                hi = x - ln2Hi
-                lo = ln2Lo
-                k = 1
-            }
-        } else {
-            mut half := 0.5
-            if negative {
-                half = -0.5
-            }
-            k = i64(invLn2 * x + half)
-            t := f64(k)
-            hi = x - t * ln2Hi
-            lo = t * ln2Lo
-        }
-        r = hi - lo
-    } else if ax < 0x3e300000 {
+    if ax < 0x3e300000 {
         return 1.0 + x
     }
-    t := r * r
-    c := r - t * (expP1 + t * (expP2 + t * (expP3 + t * (expP4 + t * expP5))))
-    if k == 0 {
-        return 1.0 - ((r * c) / (c - 2.0) - r)
+    mut half := 0.5
+    mut one i64 = 1
+    if negative {
+        half = -0.5
+        one = -1
     }
+    mut k := i64(invLn2 * x + half)
+    if ax < 0x3FF0A2B2 {
+        k = one
+    }
+    if ax <= 0x3fd62e42 {
+        k = 0
+    }
+    t := f64(k)
+    hi := x - t * ln2Hi
+    lo := t * ln2Lo
+    r := hi - lo
+    rr := r * r
+    c := r - rr * (expP1 + rr * (expP2 + rr * (expP3 + rr * (expP4 + rr * expP5))))
     y := 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
     if k >= -1021 {
         if k == 1024 {
