@@ -1,0 +1,27 @@
+// expect: 8
+// Two branches of one `if` never both run, so the spawns in them cannot
+// overlap even though each arm writes the same two variables. The checker
+// already knew this for the pieces of a `chunks` loop; it holds for any
+// memory. Ported from Cilk's rectmul, which halves along whichever side is
+// longer, and had to work the halves out before the scope to be accepted.
+
+func count(xs []i64, mut out *i64) {
+    *out = i64(xs.len)
+}
+
+func main() int {
+    xs := [8]i64{}
+    mut a := 0
+    mut b := 0
+    wide := xs.len > 4
+    scope {
+        if wide {
+            spawn count(xs[0..4], &a)
+            spawn count(xs[4..8], &b)
+        } else {
+            spawn count(xs[0..2], &a)
+            spawn count(xs[2..8], &b)
+        }
+    }
+    return int(a + b)
+}
